@@ -49,7 +49,12 @@ def _text_is_stamp(page, total_max=200, distinct_max=3):
 def plan_page(page, dominant_min=0.9, loose_min=0.5,
               overlay_max=0.05, max_objects=8, text_max=50):
     """决定当前页走 single 重建还是 complex 原样保留。"""
-    prect = page.rect
+    # 坐标系基准：get_image_rects 返回的是"裁剪框尺寸、原点归零"的未旋转坐标，
+    # 而 page.rect 在 /Rotate 非 0 时是旋转后的尺寸，直接用会把覆盖率算错、
+    # 重建后还会丢掉旋转。裁剪框原点非 0 时 get_image_rects 会给出负坐标，
+    # 因此这里同样从 0 起算。
+    prect = pymupdf.Rect(page.cropbox)
+    prect = pymupdf.Rect(0, 0, prect.width, prect.height)
     page_area = prect.width * prect.height
     entries, seen = [], set()
     for img in page.get_images(full=True):
@@ -133,8 +138,10 @@ def build(src, dst, dominant_min, verbose=True):
                 print(f"  p{pno}: {plan['mode']}（多图拼贴/混合栅格）→ 原样保留并清理元数据")
             continue
 
-        prect = src_page.rect
+        prect = pymupdf.Rect(src_page.cropbox)
         new_page = out.new_page(width=prect.width, height=prect.height)
+        if src_page.rotation:
+            new_page.set_rotation(src_page.rotation)
         stats["text_lost"] += len(src_page.get_text("text"))
 
         entry = plan["keep"][0]
@@ -151,10 +158,12 @@ def build(src, dst, dominant_min, verbose=True):
         if removed:
             stats["stripped"].append((pno, removed))
         for rect in entry["rects"]:
+            # keep_proportion 默认 True 会按原图比例做 letterbox，把非等比拉伸的
+            # 底图缩窄（如 (0,0,595,700) 变成 (50,0,545,700)），必须关闭。
             if kind == "stream":
-                new_page.insert_image(rect, stream=payload)
+                new_page.insert_image(rect, stream=payload, keep_proportion=False)
             else:
-                new_page.insert_image(rect, pixmap=payload)
+                new_page.insert_image(rect, pixmap=payload, keep_proportion=False)
         stats["rebuilt"] += 1
         stats["dropped"] += len(plan["drop"])
         if verbose and plan["drop"]:
