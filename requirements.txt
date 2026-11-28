@@ -1,0 +1,7 @@
+# 硬依赖（Python 3.9+，脚本用了 tuple[int, list[str]] 这类内置泛型注解）
+# 1.24.3 起提供 `import pymupdf` 顶层模块名，低于此版本只有 `import fitz`
+pymupdf>=1.24.3
+
+# 可选：外部元数据引擎。不安装时 clean_pdf.py 自动退回 PyMuPDF 内置清法，
+# 结果等价（脚本按「本机路径 → PATH → 内置清法」三级选择，故不在此声明）
+# exiftool  https://exiftool.org/
