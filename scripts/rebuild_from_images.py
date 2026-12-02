@@ -9,7 +9,7 @@ PDF，就能在不改一个像素的前提下让水印、logo、二维码整体�
 对于判定为 complex（多图拼贴 / Word 多图混排 / MRC 混合栅格）而原样保留的页面，
 也会自动调用内嵌图片净化逻辑，剥除其中原生 JPEG 的 EXIF/XMP/COM 元数据。
 
-用法:
+用法：
     python rebuild_from_images.py --inspect in.pdf          # 侦察
     python rebuild_from_images.py in.pdf out.pdf           # 重建
     python rebuild_from_images.py in.pdf out.pdf --min-cover 0.85
@@ -62,7 +62,11 @@ def plan_page(page, dominant_min=0.9, loose_min=0.5,
         if xref in seen:
             continue
         seen.add(xref)
-        rects = [r & prect for r in page.get_image_rects(xref)]
+        rects = [
+            clipped
+            for raw in page.get_image_rects(xref)
+            if not (clipped := raw & prect).is_empty
+        ]
         covered = sum(abs(r.width * r.height) for r in rects)
         entries.append({"xref": xref, "px": (img[2], img[3]), "rects": rects,
                         "bpc": img[4], "smask": img[1],
@@ -135,7 +139,7 @@ def build(src, dst, dominant_min, verbose=True):
             stats["copied"] += 1
             stats["complex_pages"].append(pno)
             if verbose:
-                print(f"  p{pno}: {plan['mode']}（多图拼贴/混合栅格）→ 原样保留并清理元数据")
+                print(f"  p{pno}: {plan['mode']} (多图拼贴/混合栅格) → 原样保留并清理元数据")
             continue
 
         prect = pymupdf.Rect(src_page.cropbox)
@@ -184,7 +188,7 @@ def build(src, dst, dominant_min, verbose=True):
     os.replace(tmp, dst)
 
     if verbose:
-        print(f"\n✅ 重建完成: {os.path.basename(dst)}  "
+        print(f"\n✅ 重建完成: {os.path.basename(dst)} "
               f"{os.path.getsize(dst) / 1048576:.1f}MB")
         print(f"   页数 {stats['pages']} / 图像重建 {stats['rebuilt']} 页 / "
               f"原样保留 {stats['copied']} 页 / 丢弃叠加对象 {stats['dropped']} 个")
@@ -192,13 +196,13 @@ def build(src, dst, dominant_min, verbose=True):
             print(f"   保留原书签目录: {len(toc)} 条")
         if stats["stripped"]:
             kinds = sorted({",".join(v) for _, v in stats["stripped"]})
-            print(f"   剥离重建底图元数据: {len(stats['stripped'])} 张（{'; '.join(kinds)}）")
+            print(f"   剥离重建底图元数据: {len(stats['stripped'])} 张 ({'; '.join(kinds)}) ")
         if complex_img_cnt:
-            print(f"   剥离保留页内嵌图元数据: {complex_img_cnt} 张（{', '.join(complex_img_tags)}）")
+            print(f"   剥离保留页内嵌图片元数据: {complex_img_cnt} 张 ({', '.join(complex_img_tags)})")
         if not stats["stripped"] and not complex_img_cnt:
-            print("   剥离图片级元数据: 无（图片流本身干净）")
+            print("   剥离图片级元数据: 无 (图片流本身干净)")
         if stats["text_lost"]:
-            print(f"   丢弃文字层: {stats['text_lost']} 字符（水印文字即在此层）")
+            print(f"   丢弃文字层: {stats['text_lost']} 字符 (水印文字即在此层)")
         if stats["complex_pages"]:
             print(f"   ⚠️ 以下页未重建（已清元数据，但若有水印可能仍在）: {stats['complex_pages']}")
     return stats
@@ -209,7 +213,7 @@ def verify(src, dst, dpi=80):
     a, b = pymupdf.open(src), pymupdf.open(dst)
     if a.is_encrypted:
         a.authenticate("")
-    print(f"\n差异核查（{dpi}dpi 灰度渲染）:")
+    print(f"\n差异核查 ({dpi}dpi 灰度渲染):")
     if a.page_count != b.page_count:
         print(f"  ❌ 页数不一致 {a.page_count} -> {b.page_count}")
     flagged = []
@@ -248,7 +252,7 @@ def inspect(src, dominant_min=0.9):
                   f"  文字层 {len(page.get_text('text'))} 字  形态={plan['mode']}")
             for e in plan["keep"][:2]:
                 print(f"    底图 xref{e['xref']} {e['px'][0]}x{e['px'][1]}"
-                      f" 覆盖{e['cover'] * 100:.0f}%")
+                      f"  覆盖{e['cover'] * 100:.0f}%")
             if plan["mode"] == "complex":
                 print(f"    图片对象 {len(plan['drop'])} 个，最大覆盖 "
                       f"{max(e['cover'] for e in plan['drop']) * 100:.0f}%")
