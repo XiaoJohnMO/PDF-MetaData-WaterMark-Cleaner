@@ -7,10 +7,10 @@
     Q q /gsN gs q <a> 0 0 <d> <e> <f> cm /ImNN Do Q Q
 
 特征很好认：流本身极短、只含一个图像 XObject 的绘制、同一组尺寸与坐标在多数页
-重复出现（角标类水印 191 页一模一样）。
+重复出现（逐页右下角的平台角标即是）。
 
 这类文件不能走路线 A —— 重建以"覆盖率最高的那张图即正文"为前提，遇到
-"白纸底图 + 1-bit 位图文字"的压缩件会把正文整层丢掉，191 页全变白页。
+"白纸底图 + 1-bit 位图文字"的压缩件会把正文整层丢掉，整册页面全变白页。
 
 用法：
     python strip_watermark_layer.py --inspect in.pdf
@@ -21,7 +21,6 @@ import argparse
 import collections
 import os
 import re
-import sys
 
 import pymupdf
 
@@ -55,7 +54,11 @@ def _xobject_map(doc, page):
 
 
 def find_layers(doc):
-    """扫描全部页面，返回 {签名: [命中的 (页码, 内容流 xref, 图片 xref, 几何)]}。"""
+    """扫描全部页面，返回 {签名: [(页码, 内容流 xref, 图片 xref), ...]}。
+
+    签名 = (图片 xref, cm 六个数, 图片尺寸/位深/格式)，用于区分同页的不同图层，
+    并统计同一图层在多少页重复出现。
+    """
     hits = collections.defaultdict(list)
     for page in doc:
         xmap = _xobject_map(doc, page)
@@ -132,12 +135,10 @@ def strip(src, dst, min_pages):
 
     removed = 0
     for sig, pages in targets.items():
-        for pno, cx, _img in pages:
+        for _pno, cx, _img in pages:
             s = doc.xref_stream(cx)
+            # 只删 q..Do..Q 这条自身平衡的绘制块，其余状态指令与 q/Q 配对保持不变
             new = DRAW_BLOCK.sub(b"", s)
-            # 剥完只剩状态指令，确保 q/Q 仍平衡
-            if not DRAW_BLOCK.search(s):
-                continue
             doc.update_stream(cx, new, compress=True)
             removed += 1
         print(f"  剥离 xref{sig[0]} 水印绘制指令: {len(pages)} 页")
