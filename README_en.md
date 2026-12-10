@@ -45,10 +45,10 @@ It reports a form for every page, and it is always one of two:
 
 | Form | Decision | Meaning |
 |---|---|---|
-| `single` | ① Dominant image coverage ≥ 90%; **or** ② dominant image ≥ 50% plus all of the following: every other image is either a tiny overlay < 5% or a faint overlay with mean opacity ≤ 30% (platform watermark), image objects ≤ 8, no 1-bit companion mask, and the text layer is nothing but a watermark stamp (≤ 200 characters total and ≤ 3 distinct lines) | One base image per page; watermarks and corner badges are extra overlay objects |
+| `single` | ① Dominant image coverage ≥ 90%, **with no 1-bit companion objects and no large opaque overlay (≥ 15%)**; **or** ② dominant image ≥ 50% plus all of the following: every other image is either a tiny overlay < 5% or a faint overlay with mean opacity ≤ 30% (platform watermark), image objects ≤ 8, no 1-bit companion mask, and the text layer is nothing but a watermark stamp (≤ 200 characters total and ≤ 3 distinct lines) | One base image per page; watermarks and corner badges are extra overlay objects |
 | `complex` | everything else | Multi-image collage (such as multi-photo Word exports), or MRC mixed raster (colour JPEG base + 1-bit text mask + many fragments) |
 
-A single 90% threshold is not enough. Tier ② exists to catch two kinds of normal files that are easy to miss: scans from phone apps that leave a white border (body covers only 77%–88% of the page), and platform files with a nearly transparent PNG watermark laid across more than half the page. Tier ② also requires "no 1-bit mask, text layer is only a stamp", so it does not let MRC through and does not delete body text by mistake.
+A single 90% threshold is not enough. The two extra conditions on tier ① are safety clauses: **a page-filling dominant image does not mean the body text lives inside it** — some tools pack a page as a blank-paper base plus a pile of 1-bit bitmap text tiles, where the base is only the paper. Rebuilding such a page as `single` discards the text tiles as overlays and leaves every page of the document white. Tier ② exists to catch two kinds of normal files that are easy to miss: scans from phone apps that leave a white border (body covers only 77%–88% of the page), and platform files with a nearly transparent PNG watermark laid across more than half the page. Tier ② also requires "no 1-bit mask, text layer is only a stamp", so it does not let MRC through and does not delete body text by mistake.
 
 **Criterion for a faint overlay**: the overlay carries a smask and its mean opacity is ≤ 30% (the diagonal watermark on the [企业标准信息公共服务平台 (Enterprise Standards Information Public Service Platform of China)](https://www.qybz.org.cn/) files measures only 2%). Genuine illustrations are opaque or clearly semi-transparent.
 
@@ -96,7 +96,7 @@ python scripts/clean_pdf.py <input.pdf> <output.pdf>
 This no longer hammers the file with `exiftool -all= -o` directly on the target path (which also touches structural entries and fails on existing targets). Instead:
 exiftool (if available locally, via a temp file) → PyMuPDF `set_metadata({})` + `del_xml_metadata()` + **in-place lossless stripping of embedded JPEG metadata** → `garbage=4, deflate=True`.
 
-A `complex` page (or a multi-image PDF exported from Word/WPS) cannot be safely disassembled into a single base image, so its **layout is kept as-is while envelope metadata is wiped and all pure `/DCTDecode` native JPEG image streams have their `APP1` (EXIF/XMP), `APP13` (IPTC), `COM` segments and image-level `/Metadata` sub-streams stripped in place**. `APP2` (ICC) and `APP14` (Adobe colour transform) are strictly preserved, combined filters are skipped, and **zero pixels are re-encoded**. If such a page still carries a visual watermark, use Route C and inspect by hand.
+A `complex` page (or a multi-image PDF exported from Word/WPS) cannot be safely disassembled into a single base image, so its **layout is kept as-is while envelope metadata is wiped and all pure `/DCTDecode` native JPEG image streams have their `APP1` (EXIF/XMP), `APP13` (IPTC), `COM` segments and image-level `/Metadata` sub-streams stripped in place**. `APP2` (ICC) and `APP14` (Adobe colour transform) are strictly preserved, combined filters are skipped, and **zero pixels are re-encoded**. If such a page still carries a visual watermark, first check whether it is a Route D appended layer; otherwise use Route C and inspect by hand.
 
 ## Route C: redaction white-out (last resort, lossy)
 
@@ -110,6 +110,18 @@ for r in page.search_for("<watermark keyword>"):
 ```
 
 The moment there is an overlap, **abandon white-out** — switch to a Route A rebuild, or tell the user the watermark cannot be removed losslessly. A cautionary case: a PDF carrying an iText account watermark had its repeating grid white-outed, which cut away the body glyphs underneath and left permanent white holes in the scanned base — the original is missing and cannot be repaired.
+
+## Route D: strip the appended overlay layer (watermarks added on top afterwards)
+
+```bash
+python scripts/strip_watermark_layer.py --inspect <input.pdf>
+python scripts/strip_watermark_layer.py <input.pdf> <output.pdf>
+```
+
+How to recognise it: the page's `/Contents` ends with one extra, very short content stream of the form
+`Q q /gsN gs q <a> 0 0 <d> <e> <f> cm /ImNN Do Q Q`. It draws a single image, and the same geometry repeats across most pages — corner badges normally repeat on every page of the document.
+
+What it does: delete only the `q … /ImNN Do Q` draw block. That block is self-balanced, so removing it leaves the q/Q stack and the graphics state untouched, and the body text, text layer and footer stay byte-for-byte identical. **Route A must not be used on such files**: when the body is built from a blank-paper base plus 1-bit bitmap text tiles, a rebuild discards the tiles as overlay objects and every page of the document turns white (`rebuild_from_images.py` now rejects 1-bit companions and judges those pages `complex`, but the watermark still has to be handled by this route).
 
 ## Key taboos (all learned the hard way)
 
@@ -136,6 +148,7 @@ The moment there is an overlap, **abandon white-out** — switch to a Route A re
 | CamScanner | single, body image usually 77%–88% (with a white border), plus a separate logo image of about 0.4% at bottom right | Route A — reaches the rebuild through the "dominant image ≥ 50% + tiny companions" tier |
 | Quark Scan | single, body image 82%–93%, footer carries a logo **plus QR code** PNG of about 1.5% | Route A; logo and QR code are dropped together |
 | Script-injected text watermark (e.g. `Scan By @xxx`) | body image usually fills the page; watermark is 8 pt grey vector text | Route A; the rebuild discards the text layer, no redaction needed |
+| Xiaohongshu (RED) exports (bottom-right logo + account ID) | text-based, or a "blank-paper base + 1-bit bitmap text tiles" compressed file | Route D (`strip_watermark_layer.py`); the watermark is an appended layer — **Route A is forbidden** |
 | [企业标准信息公共服务平台 (Enterprise Standards Information Public Service Platform of China)](https://www.qybz.org.cn/) | body image 85%–87%, **diagonal semi-transparent PNG watermark** covering 30%–40% (lying across the table header), platform QR code top left, "扫描全能王 创建" (created with CamScanner) bottom right, date stamp in the text layer | Route A; the faint overlay is judged by its opacity and dropped as a whole layer, leaving the body unaffected |
 | Format Factory conversions | single | Route A |
 | iText account watermark (`department:username` grid) | depends on the envelope | Route A; white-out is forbidden |
@@ -148,4 +161,5 @@ The moment there is an overlap, **abandon white-out** — switch to a Route A re
 |---|---|
 | `rebuild_from_images.py` | Scout the form (`--inspect`), extract base images and rebuild (Route A, preserving TOC bookmarks), purify embedded images on `complex` pages, diff check |
 | `clean_pdf.py` | Clean envelope metadata and embedded JPEG EXIF/XMP/COM metadata (Route B), with automatic three-tier engine selection |
+| `strip_watermark_layer.py` | Scout and strip "appended overlay layer" watermarks (Route D; removes draw instructions only, never rebuilds a page) |
 | `pdf_to_images.py` | Full-page render / extract embedded images — the two modes are kept explicitly separate; it doubles as the built-in quick PDF-to-image tool |

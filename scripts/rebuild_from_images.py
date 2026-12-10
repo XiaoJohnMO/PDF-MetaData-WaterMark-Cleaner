@@ -83,6 +83,23 @@ def plan_page(page, dominant_min=0.9, loose_min=0.5,
                 "drop": companions, "reason": reason}
 
     if best["cover"] >= dominant_min:
+        # 主图铺满不等于正文就在主图里。存在「白纸底图 + 1-bit 位图文字块」的
+        # 压缩件（部分阅读器/导图工具会这样打包）：底图只是纸面，正文由一堆
+        # 1-bit 小图拼出来。若照 single 重建，文字块会被当成叠加对象整体丢弃，
+        # 整页变白。1-bit 伴生对象与"大块不透明叠加"都按 complex 原样保留。
+        masks = [e for e in companions if e["bpc"] == 1]
+        if masks:
+            covered = sum(e["cover"] for e in masks)
+            return {"mode": "complex", "page": page, "keep": [], "drop": entries,
+                    "reason": f"主图铺满，但另有 {len(masks)} 个 1-bit 伴生对象"
+                              f"（合计覆盖 {covered * 100:.0f}%），疑似位图文字层"}
+        solid = [e for e in companions
+                 if e["cover"] >= overlay_max and not _is_faint_overlay(page, e)]
+        if any(e["cover"] >= 0.15 for e in solid):
+            big = max(solid, key=lambda e: e["cover"])
+            return {"mode": "complex", "page": page, "keep": [], "drop": entries,
+                    "reason": f"主图铺满，但另有不透明叠加覆盖 "
+                              f"{big['cover'] * 100:.0f}%，疑似正文碎块而非角标"}
         return single(f"主图覆盖 {best['cover'] * 100:.0f}%")
 
     if best["cover"] < loose_min:
@@ -139,7 +156,8 @@ def build(src, dst, dominant_min, verbose=True):
             stats["copied"] += 1
             stats["complex_pages"].append(pno)
             if verbose:
-                print(f"  p{pno}: {plan['mode']} (多图拼贴/混合栅格) → 原样保留并清理元数据")
+                why = plan.get("reason", "多图拼贴/混合栅格")
+                print(f"  p{pno}: complex ({why}) → 原样保留并清理元数据")
             continue
 
         prect = pymupdf.Rect(src_page.cropbox)
@@ -256,6 +274,8 @@ def inspect(src, dominant_min=0.9):
             if plan["mode"] == "complex":
                 print(f"    图片对象 {len(plan['drop'])} 个，最大覆盖 "
                       f"{max(e['cover'] for e in plan['drop']) * 100:.0f}%")
+            if plan.get("reason"):
+                print(f"    判定: {plan['reason']}")
     print(f"\n形态统计: {modes}")
     doc.close()
 
