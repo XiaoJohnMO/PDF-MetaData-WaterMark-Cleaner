@@ -24,7 +24,7 @@
 
 ## 依赖
 
-硬依赖只有两样：Python 3 与 PyMuPDF（`pip install pymupdf`）。exiftool 是**可选项**，
+硬依赖只有两样：Python 3 与 PyMuPDF（`pip install pymupdf`），版本声明见根目录 `requirements.txt`。exiftool 是**可选项**，
 不是必须装的东西——脚本按「本机已装路径 → PATH → PyMuPDF 内置清法」自动选择：
 
 | 情况 | 脚本行为 |
@@ -121,6 +121,8 @@ python scripts/strip_watermark_layer.py --inspect <input.pdf>
 python scripts/strip_watermark_layer.py <input.pdf> <output.pdf>
 ```
 
+适用：小红书等平台导出的讲义/电子书，右下角 logo 与账号水印是页面末尾追加的短内容流画上去的角标，不属于正文图层。
+
 识别特征：页面 `/Contents` 末尾多出一段极短的独立内容流，形如
 `Q q /gsN gs q <a> 0 0 <d> <e> <f> cm /ImNN Do Q Q`，只画一张图，且同一组尺寸与坐标在多数页重复（角标类水印通常在整册逐页重复）。
 
@@ -166,3 +168,9 @@ python scripts/strip_watermark_layer.py <input.pdf> <output.pdf>
 | `clean_pdf.py` | 清外壳元数据与内嵌 JPEG EXIF/XMP/COM 元数据（路线 B），三级引擎自动选择 |
 | `strip_watermark_layer.py` | 侦察并剥离「页面末尾追加图层」式水印（路线 D，只删绘制指令，不重建页面） |
 | `pdf_to_images.py` | 整页渲染 / 提取内嵌图，两种模式显式区分，同时充当内置的PDF转图片快捷小工具 |
+
+## 目录结构
+
+- `scripts/`：全部可执行 Python 脚本，平铺存放，不分子目录；
+- `requirements.txt`：Python 依赖版本声明（自动化安装读取）；
+- `.gitignore`：忽略 `__pycache__/`、`*.pyc`、`.DS_Store` 等编译与系统垃圾文件。
