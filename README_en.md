@@ -22,7 +22,7 @@ It can be installed for AI Agents as a skill to use.
 
 ## Dependencies
 
-There are only two hard dependencies: Python 3 and PyMuPDF (`pip install pymupdf`). exiftool is an
+There are only two hard dependencies: Python 3 and PyMuPDF (`pip install pymupdf`); the pinned versions live in `requirements.txt` at the repo root. exiftool is an
 **optional** extra, not something that has to be installed — the script selects automatically in the order "locally configured path → PATH → PyMuPDF built-in cleaning":
 
 | Situation | Script behaviour |
@@ -118,6 +118,8 @@ python scripts/strip_watermark_layer.py --inspect <input.pdf>
 python scripts/strip_watermark_layer.py <input.pdf> <output.pdf>
 ```
 
+Use for handouts/e-books exported from platforms such as Xiaohongshu (RED): the bottom-right logo and account badge are a short content stream appended at the end of each page, separate from the body layer.
+
 How to recognise it: the page's `/Contents` ends with one extra, very short content stream of the form
 `Q q /gsN gs q <a> 0 0 <d> <e> <f> cm /ImNN Do Q Q`. It draws a single image, and the same geometry repeats across most pages — corner badges normally repeat on every page of the document.
 
@@ -147,7 +149,7 @@ What it does: delete only the `q … /ImNN Do Q` draw block. That block is self-
 | Konica Minolta bizhub (KM_3xx / C3xx) | mostly complex | Route B; clean envelope and automatically strip `COM` (e.g. `KM_<model>`) plus EXIF/XMP segments from embedded JPEGs in place |
 | CamScanner | single, body image usually 77%–88% (with a white border), plus a separate logo image of about 0.4% at bottom right | Route A — reaches the rebuild through the "dominant image ≥ 50% + tiny companions" tier |
 | Quark Scan | single, body image 82%–93%, footer carries a logo **plus QR code** PNG of about 1.5% | Route A; logo and QR code are dropped together |
-| Script-injected text watermark (e.g. `Scan By @xxx`) | body image usually fills the page; watermark is 8 pt grey vector text | Route A; the rebuild discards the text layer, no redaction needed |
+| Script-injected text watermark (e.g. `Scan By @xxx`) | body image usually fills the page; the watermark is 8 pt grey vector text | Route A; the rebuild discards the text layer, no redaction needed |
 | Xiaohongshu (RED) exports (bottom-right logo + account ID) | text-based, or a "blank-paper base + 1-bit bitmap text tiles" compressed file | Route D (`strip_watermark_layer.py`); the watermark is an appended layer — **Route A is forbidden** |
 | [企业标准信息公共服务平台 (Enterprise Standards Information Public Service Platform of China)](https://www.qybz.org.cn/) | body image 85%–87%, **diagonal semi-transparent PNG watermark** covering 30%–40% (lying across the table header), platform QR code top left, "扫描全能王 创建" (created with CamScanner) bottom right, date stamp in the text layer | Route A; the faint overlay is judged by its opacity and dropped as a whole layer, leaving the body unaffected |
 | Format Factory conversions | single | Route A |
@@ -163,3 +165,9 @@ What it does: delete only the `q … /ImNN Do Q` draw block. That block is self-
 | `clean_pdf.py` | Clean envelope metadata and embedded JPEG EXIF/XMP/COM metadata (Route B), with automatic three-tier engine selection |
 | `strip_watermark_layer.py` | Scout and strip "appended overlay layer" watermarks (Route D; removes draw instructions only, never rebuilds a page) |
 | `pdf_to_images.py` | Full-page render / extract embedded images — the two modes are kept explicitly separate; it doubles as the built-in quick PDF-to-image tool |
+
+## Directory layout
+
+- `scripts/`: all executable Python scripts, kept flat with no subdirectories;
+- `requirements.txt`: pinned Python dependency versions, read by automated installs;
+- `.gitignore`: ignores build and system junk such as `__pycache__/`, `*.pyc` and `.DS_Store`.
