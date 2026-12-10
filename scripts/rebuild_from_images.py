@@ -10,8 +10,8 @@ PDF，就能在不改一个像素的前提下让水印、logo、二维码整体�
 也会自动调用内嵌图片净化逻辑，剥除其中原生 JPEG 的 EXIF/XMP/COM 元数据。
 
 用法：
-    python rebuild_from_images.py --inspect in.pdf          # 侦察
-    python rebuild_from_images.py in.pdf out.pdf           # 重建
+    python rebuild_from_images.py --inspect in.pdf        # 侦察
+    python rebuild_from_images.py in.pdf out.pdf          # 重建
     python rebuild_from_images.py in.pdf out.pdf --min-cover 0.85
 """
 import argparse
@@ -19,6 +19,10 @@ import os
 import sys
 
 import pymupdf
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
 from clean_pdf import strip_embedded_images_metadata, strip_jpeg_bytes
 
@@ -31,6 +35,8 @@ def _is_faint_overlay(page, entry, alpha_max=0.3):
     try:
         pix = pymupdf.Pixmap(page.parent, smask)
         samples = pix.samples
+        if not samples:
+            return False
         return (sum(samples) / len(samples)) / 255 <= alpha_max
     except Exception:
         return False
@@ -121,6 +127,8 @@ def plan_page(page, dominant_min=0.9, loose_min=0.5,
 def image_payload(doc, xref):
     """取出单张图的可用载荷并剥除图片级元数据。"""
     info = doc.extract_image(xref)
+    if not info:
+        return None, None, []
     if info["ext"] in ("jpeg", "jpg"):
         payload, removed = strip_jpeg_bytes(info["image"])
         return "stream", payload, removed
@@ -157,13 +165,14 @@ def build(src, dst, dominant_min, verbose=True):
             stats["complex_pages"].append(pno)
             if verbose:
                 why = plan.get("reason", "多图拼贴/混合栅格")
-                print(f"  p{pno}: complex ({why}) → 原样保留并清理元数据")
+                print(f"  p{pno}: {plan['mode']} ({why}) -> 原样保留并清理元数据")
             continue
 
         prect = pymupdf.Rect(src_page.cropbox)
         new_page = out.new_page(width=prect.width, height=prect.height)
         if src_page.rotation:
             new_page.set_rotation(src_page.rotation)
+
         stats["text_lost"] += len(src_page.get_text("text"))
 
         entry = plan["keep"][0]
@@ -174,7 +183,7 @@ def build(src, dst, dominant_min, verbose=True):
             stats["copied"] += 1
             stats["complex_pages"].append(pno)
             if verbose:
-                print(f"  p{pno}: 底图无法解码 → 原样保留")
+                print(f"  p{pno}: 底图无法解码 -> 原样保留")
             continue
 
         if removed:
@@ -214,15 +223,15 @@ def build(src, dst, dominant_min, verbose=True):
             print(f"   保留原书签目录: {len(toc)} 条")
         if stats["stripped"]:
             kinds = sorted({",".join(v) for _, v in stats["stripped"]})
-            print(f"   剥离重建底图元数据: {len(stats['stripped'])} 张 ({'; '.join(kinds)}) ")
+            print(f"   剥离重建底图元数据: {len(stats['stripped'])} 张 ({'; '.join(kinds)})")
         if complex_img_cnt:
             print(f"   剥离保留页内嵌图片元数据: {complex_img_cnt} 张 ({', '.join(complex_img_tags)})")
         if not stats["stripped"] and not complex_img_cnt:
-            print("   剥离图片级元数据: 无 (图片流本身干净)")
+            print("   剥离图片级元数据: 无（图片流本身干净）")
         if stats["text_lost"]:
-            print(f"   丢弃文字层: {stats['text_lost']} 字符 (水印文字即在此层)")
+            print(f"   丢弃文字层: {stats['text_lost']} 字符（水印文字即在此层）")
         if stats["complex_pages"]:
-            print(f"   ⚠️ 以下页未重建（已清元数据，但若有水印可能仍在）: {stats['complex_pages']}")
+            print(f"   ⚠️  以下页未重建（已清元数据，但若有水印可能仍在）: {stats['complex_pages']}")
     return stats
 
 
@@ -231,6 +240,8 @@ def verify(src, dst, dpi=80):
     a, b = pymupdf.open(src), pymupdf.open(dst)
     if a.is_encrypted:
         a.authenticate("")
+    if b.is_encrypted:
+        b.authenticate("")
     print(f"\n差异核查 ({dpi}dpi 灰度渲染):")
     if a.page_count != b.page_count:
         print(f"  ❌ 页数不一致 {a.page_count} -> {b.page_count}")
@@ -241,12 +252,14 @@ def verify(src, dst, dpi=80):
         if (pa.width, pa.height) != (pb.width, pb.height):
             flagged.append((i + 1, "尺寸不一致"))
             continue
+        if not pa.samples:
+            continue
         diff = sum(1 for x, y in zip(pa.samples, pb.samples)
                    if abs(x - y) > 25) / len(pa.samples)
         if diff > 0.25:
             flagged.append((i + 1, f"{diff * 100:.0f}%"))
     if flagged:
-        print("  ⚠️ 需人工看图的页面:", flagged)
+        print("  ⚠️  需人工看图的页面:", flagged)
     else:
         print("  全部页面差异均在安全范围")
     a.close()
@@ -271,8 +284,8 @@ def inspect(src, dominant_min=0.9):
             for e in plan["keep"][:2]:
                 print(f"    底图 xref{e['xref']} {e['px'][0]}x{e['px'][1]}"
                       f"  覆盖{e['cover'] * 100:.0f}%")
-            if plan["mode"] == "complex":
-                print(f"    图片对象 {len(plan['drop'])} 个，最大覆盖 "
+            if plan["mode"] == "complex" and plan["drop"]:
+                print(f"    图片对象 {len(plan['drop'])} 个, 最大覆盖 "
                       f"{max(e['cover'] for e in plan['drop']) * 100:.0f}%")
             if plan.get("reason"):
                 print(f"    判定: {plan['reason']}")
@@ -286,7 +299,7 @@ def main():
     ap.add_argument("dst", nargs="?")
     ap.add_argument("--inspect", action="store_true", help="只侦察不重建")
     ap.add_argument("--min-cover", type=float, default=0.9,
-                    help="判定'单图铺满整页'的覆盖率阈值，默认 0.9")
+                    help="判定'单图铺满整页'的覆盖率阈值, 默认 0.9")
     ap.add_argument("--no-verify", action="store_true", help="跳过差异核查")
     args = ap.parse_args()
 

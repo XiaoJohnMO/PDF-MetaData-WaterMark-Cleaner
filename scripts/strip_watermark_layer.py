@@ -16,31 +16,55 @@
     python strip_watermark_layer.py --inspect in.pdf
     python strip_watermark_layer.py in.pdf out.pdf
     python strip_watermark_layer.py in.pdf out.pdf --min-pages 0.9
+    python strip_watermark_layer.py in.pdf out.pdf --max-stream-bytes 1024
 """
 import argparse
 import collections
 import os
 import re
+import sys
 
 import pymupdf
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
 from clean_pdf import strip_embedded_images_metadata
 
-# 只含 q / cm / gs / Do 的一条绘制指令块（q 到 Q 内部，自身平衡）
+# PDF 数值字面量（整数/小数，允许 +/- 号及前导小数点）
+_NUM = rb"[+-]?(?:\d+\.?\d*|\.\d+)"
+# PDF 名称对象：/ 后跟非空白、非分隔符字符
+_NAME = rb"/([^\s/<>\[\]()%{}]+)"
+
+# 只含 q / (可选 gs) / cm / Do / Q 的一条绘制指令块（自身 q/Q 平衡）
 DRAW_BLOCK = re.compile(
-    rb"q\s+(?:-?[\d.]+\s+){6}cm\s*/([^\s/<>\[\]()]+)\s+Do\s+Q"
+    rb"q\s+"
+    rb"(?:" + _NAME + rb"\s+gs\s+)?"
+    rb"((?:" + _NUM + rb"\s+){6})cm\s*"
+    + _NAME + rb"\s+Do\s+Q"
 )
-# 允许出现在待剥离流里的操作符白名单（去掉注释与数字/名字后剩下的 token）
+
+# 允许出现在待剥离流里的操作符白名单
 ALLOWED_OPS = {b"q", b"Q", b"cm", b"gs", b"Do", b"n", b"W", b"W*", b"re"}
 
+_COMMENT_RE = re.compile(rb"%[^\r\n]*")
+_NAME_RE = re.compile(rb"/[^\s/<>\[\]()%{}]+")
+_DELIM_RE = re.compile(rb"[\[\]()<>{}]")
+_OP_RE = re.compile(rb"^[A-Za-z]+\*?$")
 
-def _tokens(stream: bytes):
-    stream = re.sub(rb"%[^\r\n]*", b" ", stream)
-    return stream.split()
+
+def _extract_ops(stream: bytes) -> set[bytes]:
+    """剔除注释与名称对象后提取操作符集合，避免名称粘连或含 * 号导致误判。"""
+    cleaned = _COMMENT_RE.sub(b" ", stream)
+    cleaned = _NAME_RE.sub(b" ", cleaned)
+    cleaned = _DELIM_RE.sub(b" ", cleaned)
+    return {tok for tok in cleaned.split() if _OP_RE.match(tok)}
 
 
-def _xobject_map(doc, page):
-    """/ImNN -> xref 的映射（Resources/XObject 可能是间接引用）。"""
+def _xobject_map(doc, page) -> dict[str, int]:
+    """/ImNN -> xref 的映射（兼容间接 Resources 及父节点继承）。"""
+    mapping: dict[str, int] = {}
     key = doc.xref_get_key(page.xref, "Resources/XObject")
     if key[0] == "xref":
         xref = int(key[1].split()[0])
@@ -48,15 +72,32 @@ def _xobject_map(doc, page):
     elif key[0] == "dict":
         text = key[1]
     else:
-        return {}
-    return {n: int(x) for n, x in
-            re.findall(r"/([^\s/<>\[\]()]+)\s+(\d+)\s+0\s+R", text)}
+        text = ""
+    if text:
+        for name, xref_str in re.findall(r"/([^\s/<>\[\]()%{}]+)\s+(\d+)\s+0\s+R", text):
+            mapping[name] = int(xref_str)
+
+    # 补充合并 page.get_images(full=True)，覆盖从父 /Pages 继承的 Resources
+    for img in page.get_images(full=True):
+        if len(img) > 7 and img[7] and img[7] not in mapping:
+            mapping[img[7]] = img[0]
+    return mapping
 
 
-def find_layers(doc):
+def _img_size(doc, xref):
+    try:
+        info = doc.extract_image(xref)
+        if not info:
+            return (0, 0, 0, "?")
+        return (info["width"], info["height"], info["bpc"], info["ext"])
+    except Exception:
+        return (0, 0, 0, "?")
+
+
+def find_layers(doc, max_stream_bytes=600):
     """扫描全部页面，返回 {签名: [(页码, 内容流 xref, 图片 xref), ...]}。
 
-    签名 = (图片 xref, cm 六个数, 图片尺寸/位深/格式)，用于区分同页的不同图层，
+    签名 = (图片 xref, 归一化 cm 六个数, 图片尺寸/位深/格式)，用于区分同页的不同图层，
     并统计同一图层在多少页重复出现。
     """
     hits = collections.defaultdict(list)
@@ -67,41 +108,44 @@ def find_layers(doc):
                 s = doc.xref_stream(cx)
             except Exception:
                 continue
-            if not s or len(s) > 600:
+            if not s or len(s) > max_stream_bytes:
                 continue
-            if not DRAW_BLOCK.search(s):
+            matches = list(DRAW_BLOCK.finditer(s))
+            if not matches:
                 continue
-            ops = {t for t in _tokens(s) if t.isalpha() or t.endswith(b"*")}
+            ops = _extract_ops(s)
             if not ops <= ALLOWED_OPS:
                 continue
-            names = {m.group(1).decode() for m in DRAW_BLOCK.finditer(s)}
+            names = {m.group(3).decode("latin1") for m in matches}
             if len(names) != 1:
                 continue
             name = names.pop()
             img = xmap.get(name)
             if img is None:
                 continue
-            geo = DRAW_BLOCK.search(s).group(0).split()
-            nums = tuple(geo[1:7])
+            try:
+                nums = tuple(round(float(x), 4) for x in matches[0].group(2).split())
+            except ValueError:
+                continue
+            if len(nums) != 6:
+                continue
             sig = (img, nums, _img_size(doc, img))
             hits[sig].append((page.number + 1, cx, img))
     return hits
 
 
-def _img_size(doc, xref):
-    try:
-        info = doc.extract_image(xref)
-        return (info["width"], info["height"], info["bpc"], info["ext"])
-    except Exception:
-        return (0, 0, 0, "?")
-
-
-def inspect(src, min_pages):
+def inspect(src, min_pages, max_stream_bytes=600):
     doc = pymupdf.open(src)
+    if doc.is_encrypted:
+        doc.authenticate("")
     n = doc.page_count
     print(f"文件: {os.path.basename(src)}  页数: {n}  "
           f"大小: {os.path.getsize(src) / 1048576:.1f}MB")
-    layers = find_layers(doc)
+    if n == 0:
+        print("空文档，无页面可检查")
+        doc.close()
+        return
+    layers = find_layers(doc, max_stream_bytes=max_stream_bytes)
     if not layers:
         print("未发现追加图层水印")
         doc.close()
@@ -109,38 +153,47 @@ def inspect(src, min_pages):
     for (img, nums, size), pages in sorted(
             layers.items(), key=lambda kv: -len(kv[1])):
         cover = len(pages) / n
-        flag = "候选" if cover >= min_pages else "零星（不动）"
-        print(f"\n  图片 xref{img}  {size[0]}x{size[1]}px {size[3]}  "
+        flag = "候选" if cover >= min_pages else "零星 (不动)"
+        cm_str = " ".join(f"{v:g}" for v in nums)
+        print(f"\n 图片 xref{img}  {size[0]}x{size[1]}px {size[3]} "
               f"出现 {len(pages)}/{n} 页 ({cover * 100:.0f}%)  [{flag}]")
-        print(f"  几何 cm={b' '.join(nums).decode()}  "
-              f"→ 位于({float(nums[4]):.0f},{float(nums[5]):.0f}) "
-              f"尺寸 {float(nums[0]):.0f}x{float(nums[3]):.0f}pt")
+        print(f"  几何 cm={cm_str} "
+              f"→ 位于({nums[4]:.0f},{nums[5]:.0f}) "
+              f"尺寸 {nums[0]:.0f}x{nums[3]:.0f}pt")
         print(f"  内容流 xref 样例: {[p[1] for p in pages[:5]]}")
     doc.close()
 
 
-def strip(src, dst, min_pages):
+def strip(src, dst, min_pages, max_stream_bytes=600):
     doc = pymupdf.open(src)
     if doc.is_encrypted:
         doc.authenticate("")
     n = doc.page_count
-    layers = find_layers(doc)
-
-    targets = {sig: pages for sig, pages in layers.items()
-               if len(pages) / n >= min_pages}
-    if not targets:
-        print("未发现重复出现的追加图层水印，放弃处理（不改动文件）")
+    if n == 0:
+        print("空文档，放弃处理 (不改动文件)")
         doc.close()
         return False
 
-    removed = 0
+    layers = find_layers(doc, max_stream_bytes=max_stream_bytes)
+    targets = {sig: pages for sig, pages in layers.items()
+               if len(pages) / n >= min_pages}
+    if not targets:
+        print("未发现重复出现的追加图层水印，放弃处理 (不改动文件)")
+        doc.close()
+        return False
+
+    removed_streams = 0
+    updated_cx: set[int] = set()
     for sig, pages in targets.items():
         for _pno, cx, _img in pages:
+            if cx in updated_cx:
+                continue
             s = doc.xref_stream(cx)
             # 只删 q..Do..Q 这条自身平衡的绘制块，其余状态指令与 q/Q 配对保持不变
             new = DRAW_BLOCK.sub(b"", s)
             doc.update_stream(cx, new, compress=True)
-            removed += 1
+            updated_cx.add(cx)
+            removed_streams += 1
         print(f"  剥离 xref{sig[0]} 水印绘制指令: {len(pages)} 页")
 
     img_cnt, img_tags = strip_embedded_images_metadata(doc)
@@ -152,8 +205,8 @@ def strip(src, dst, min_pages):
     doc.close()
     os.replace(tmp, dst)
 
-    print(f"\n✅ {os.path.basename(dst)}  {os.path.getsize(dst) / 1048576:.1f}MB  "
-          f"{n} 页  剥离绘制指令 {removed} 处")
+    print(f"\n✅ {os.path.basename(dst)}  {os.path.getsize(dst) / 1048576:.1f}MB "
+          f"{n} 页  更新内容流 {removed_streams} 处")
     if toc:
         print(f"   保留书签 {len(toc)} 条")
     if img_cnt:
@@ -163,6 +216,10 @@ def strip(src, dst, min_pages):
 
 def verify(src, dst, dpi=80):
     a, b = pymupdf.open(src), pymupdf.open(dst)
+    if a.is_encrypted:
+        a.authenticate("")
+    if b.is_encrypted:
+        b.authenticate("")
     print(f"\n差异核查 ({dpi}dpi 灰度):")
     if a.page_count != b.page_count:
         print(f"  ❌ 页数不一致 {a.page_count} -> {b.page_count}")
@@ -173,6 +230,8 @@ def verify(src, dst, dpi=80):
         if (pa.width, pa.height) != (pb.width, pb.height):
             print(f"  ❌ p{i + 1} 尺寸不一致")
             continue
+        if not pa.samples:
+            continue
         diff = sum(1 for x, y in zip(pa.samples, pb.samples)
                    if abs(x - y) > 25) / len(pa.samples)
         if diff > worst:
@@ -181,7 +240,7 @@ def verify(src, dst, dpi=80):
             blank.append(i + 1)
     print(f"  最大差异 {worst * 100:.2f}% (p{worst_p})")
     if blank:
-        print(f"  ⚠️ 疑似空白页 {blank[:10]} 共 {len(blank)} 页 —— 必须回原件对照")
+        print(f"  ⚠️  疑似空白页 {blank[:10]} 共 {len(blank)} 页 — 必须回原件对照")
     else:
         print("  无空白页")
     a.close()
@@ -194,16 +253,18 @@ def main():
     ap.add_argument("dst", nargs="?")
     ap.add_argument("--inspect", action="store_true")
     ap.add_argument("--min-pages", type=float, default=0.5,
-                    help="同一水印图层需出现在多少比例的页面上才动手，默认 0.5")
+                    help="同一水印图层需出现在多少比例的页面上才动手, 默认 0.5")
+    ap.add_argument("--max-stream-bytes", type=int, default=600,
+                    help="候选追加内容流的最大字节数上限, 默认 600")
     ap.add_argument("--no-verify", action="store_true")
     args = ap.parse_args()
 
     if args.inspect:
-        inspect(args.src, args.min_pages)
+        inspect(args.src, args.min_pages, args.max_stream_bytes)
         return
     if not args.dst:
         ap.error("需要输出路径")
-    if strip(args.src, args.dst, args.min_pages) and not args.no_verify:
+    if strip(args.src, args.dst, args.min_pages, args.max_stream_bytes) and not args.no_verify:
         verify(args.src, args.dst)
 
 

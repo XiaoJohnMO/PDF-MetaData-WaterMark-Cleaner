@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """PDF 隐私元数据清理（路线 B）：清理外壳 Info/XMP + 原地无损剥离内嵌 JPEG 元数据。
 
-用法:
+用法：
     python clean_pdf.py <input.pdf> [output.pdf]
 
-- 外壳清理：优先本机指定 exiftool → 系统 PATH exiftool → PyMuPDF 内置清法。
+- 外壳清理：优先本机指定 exiftool -> 系统 PATH exiftool -> PyMuPDF 内置清法。
 - 内嵌图片清理：原地剥离 PDF 内所有纯 JPEG 图像流的 EXIF/XMP/IPTC/COM
   （包括 Word/WPS 转 PDF 里的多张照片、扫描仪 KM_xxx 注释等），不重编码像素，
   严格保留 APP2(ICC) 与 APP14(Adobe 色彩标记)，跳过组合滤镜以防反色。
@@ -21,8 +21,8 @@ import pymupdf
 # 本机已装好的 exiftool 绝对路径（可选）。打包分享给他人时这一行应保持为 None。
 LOCAL_EXIFTOOL = None
 
-# 只剥除 APP1(EXIF/XMP)、APP13(Photoshop/IPTC)、COM(注释/设备型号)。
-# 必须保留 APP0(JFIF)、APP2(ICC)、APP14(Adobe 色彩变换)，否则 CMYK 会反色。
+# 只删除 APP1(EXIF/XMP)、APP13(Photoshop/IPTC)、COM(注释/设备型号)。
+# 必须保留 APP0(JFIF)、APP2(ICC)、APP14(Adobe 色彩转换)，否则 CMYK 会反色。
 JPEG_DROP = {0xE1, 0xED}
 
 PRIVACY_TAGS = [
@@ -46,10 +46,17 @@ def strip_jpeg_bytes(data: bytes):
     removed, pos, n = [], 2, len(data)
     while pos < n - 1:
         if data[pos] != 0xFF:
+            out.append(data[pos])
             pos += 1
             continue
+        # JPEG 规范允许标记前存在连续 0xFF 填充字节
+        while pos + 1 < n and data[pos + 1] == 0xFF:
+            pos += 1
+        if pos + 1 >= n:
+            out += data[pos:]
+            break
         marker = data[pos + 1]
-        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+        if marker in (0x00, 0x01, 0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
             out += data[pos:pos + 2]
             pos += 2
             continue
@@ -60,6 +67,10 @@ def strip_jpeg_bytes(data: bytes):
             out += data[pos:]
             break
         seg_len = struct.unpack(">H", data[pos + 2:pos + 4])[0]
+        if seg_len < 2 or pos + 2 + seg_len > n:
+            # 异常/截断段，保守原样保留剩余字节避免破坏图像
+            out += data[pos:]
+            break
         if marker == 0xFE:
             removed.append("COM")
             pos += 2 + seg_len
@@ -73,6 +84,19 @@ def strip_jpeg_bytes(data: bytes):
     return bytes(out), removed
 
 
+def _is_cleanable_pure_dct(doc: pymupdf.Document, xref: int) -> bool:
+    """判断图像 XObject 是否为无 DecodeParms 的纯 /DCTDecode 流。"""
+    flt = doc.xref_get_key(xref, "Filter")
+    is_pure_dct = (
+        flt == ("name", "/DCTDecode")
+        or flt[1].replace(" ", "") == "[/DCTDecode]"
+    )
+    if not is_pure_dct:
+        return False
+    decode_parms = doc.xref_get_key(xref, "DecodeParms")
+    return decode_parms[0] == "null"
+
+
 def strip_embedded_images_metadata(doc: pymupdf.Document) -> tuple[int, list[str]]:
     """原地无损剥离 PDF 内嵌图片对象的 EXIF/XMP/COM 及图片级 /Metadata 子流。"""
     cleaned_count = 0
@@ -84,36 +108,29 @@ def strip_embedded_images_metadata(doc: pymupdf.Document) -> tuple[int, list[str
             if subtype != ("name", "/Image"):
                 continue
 
+            touched = False
+
             # 1. 若图片 XObject 自身挂有独立 /Metadata (XMP) 子流，直接解绑
             meta_ref = doc.xref_get_key(xref, "Metadata")
             if meta_ref[0] != "null":
                 doc.xref_set_key(xref, "Metadata", "null")
                 removed_tags.add("ImageXMP")
+                touched = True
 
-            # 2. 仅处理纯 /DCTDecode 滤镜（原生 JPEG 流）；
+            # 2. 仅处理无 DecodeParms 的纯 /DCTDecode 滤镜（原生 JPEG 流）；
             #    跳过 [/FlateDecode /DCTDecode] 等组合滤镜，防止写回后渲染反色。
-            flt = doc.xref_get_key(xref, "Filter")
-            is_pure_dct = (
-                flt == ("name", "/DCTDecode")
-                or flt[1].replace(" ", "") == "[/DCTDecode]"
-            )
-            if not is_pure_dct:
-                continue
+            if _is_cleanable_pure_dct(doc, xref):
+                raw = doc.xref_stream_raw(xref)
+                if raw:
+                    cleaned, removed = strip_jpeg_bytes(raw)
+                    if removed:
+                        doc.update_stream(xref, cleaned, compress=False)
+                        doc.xref_set_key(xref, "Filter", "/DCTDecode")
+                        removed_tags.update(removed)
+                        touched = True
 
-            decode_parms = doc.xref_get_key(xref, "DecodeParms")
-            if decode_parms[0] != "null":
-                continue
-
-            raw = doc.xref_stream_raw(xref)
-            if not raw:
-                continue
-
-            cleaned, removed = strip_jpeg_bytes(raw)
-            if removed:
-                doc.update_stream(xref, cleaned, compress=False)
-                doc.xref_set_key(xref, "Filter", "/DCTDecode")
+            if touched:
                 cleaned_count += 1
-                removed_tags.update(removed)
         except Exception:
             continue
 
@@ -121,7 +138,7 @@ def strip_embedded_images_metadata(doc: pymupdf.Document) -> tuple[int, list[str
 
 
 def exiftool_cmd():
-    """按 本机绝对路径 → PATH exiftool 的顺序查找，均不可用返回 None。"""
+    """按 本机绝对路径 -> PATH exiftool 的顺序查找，均不可用返回 None。"""
     candidates = (
         (LOCAL_EXIFTOOL, "本机路径"),
         (Path(shutil.which("exiftool")) if shutil.which("exiftool") else None, "系统 PATH"),
@@ -146,19 +163,27 @@ def exiftool_cmd():
 
 def verify_with_pymupdf(dst: str) -> bool:
     doc = pymupdf.open(dst)
+    if doc.is_encrypted:
+        doc.authenticate("")
     meta = {k: v for k, v in doc.metadata.items()
             if k not in ("format", "encryption") and v}
     xmp = doc.get_xml_metadata()
 
-    # 抽检内嵌 JPEG 是否仍有残留元数据
+    # 抽检内嵌图片是否仍有残留元数据（与清理条件对齐）
     img_leaks = 0
     for xref in range(1, doc.xref_length()):
-        if doc.xref_get_key(xref, "Subtype") == ("name", "/Image"):
-            flt = doc.xref_get_key(xref, "Filter")
-            if flt == ("name", "/DCTDecode") or flt[1].replace(" ", "") == "[/DCTDecode]":
+        try:
+            if doc.xref_get_key(xref, "Subtype") != ("name", "/Image"):
+                continue
+            if doc.xref_get_key(xref, "Metadata")[0] != "null":
+                img_leaks += 1
+                continue
+            if _is_cleanable_pure_dct(doc, xref):
                 _, rem = strip_jpeg_bytes(doc.xref_stream_raw(xref))
                 if rem:
                     img_leaks += 1
+        except Exception:
+            continue
     doc.close()
 
     if meta or xmp.strip() or img_leaks:
@@ -168,7 +193,7 @@ def verify_with_pymupdf(dst: str) -> bool:
         if xmp.strip():
             print("  XMP 流仍存在", file=sys.stderr)
         if img_leaks:
-            print(f"  仍有 {img_leaks} 张内嵌 JPEG 含 EXIF/COM 段", file=sys.stderr)
+            print(f"  仍有 {img_leaks} 张内嵌图片含 EXIF/COM/XMP 元数据", file=sys.stderr)
         return False
 
     print(f"✅ {os.path.basename(dst)}: 外壳及内嵌图片隐私元数据已彻底清除 "
@@ -203,13 +228,19 @@ def clean_pdf(src: str, dst: str) -> bool:
     tmp_out = dst + ".tmp"
 
     try:
+        used_exiftool = False
         if cmd:
             if os.path.exists(tmp_exif):
                 os.remove(tmp_exif)
-            subprocess.run([*cmd, "-all=", "-o", tmp_exif, src],
-                           check=True, capture_output=True)
-            working_src = tmp_exif
-            engine_msg = f"exiftool ({label}) + PyMuPDF 图像流净化"
+            try:
+                subprocess.run([*cmd, "-all=", "-o", tmp_exif, src],
+                               check=True, capture_output=True)
+                working_src = tmp_exif
+                engine_msg = f"exiftool ({label}) + PyMuPDF 图像流净化"
+                used_exiftool = True
+            except subprocess.CalledProcessError:
+                working_src = src
+                engine_msg = "PyMuPDF 内置清法 + 图像流净化 (exiftool 预处理失败已自动降级)"
         else:
             working_src = src
             engine_msg = "PyMuPDF 内置清法 + 图像流净化"
@@ -228,11 +259,11 @@ def clean_pdf(src: str, dst: str) -> bool:
 
         print(f"清理引擎: {engine_msg}")
         if img_cnt:
-            print(f"内嵌图片净化: 清理 {img_cnt} 张 JPEG（剥离 {', '.join(img_tags)}）")
+            print(f"内嵌图片净化: 清理 {img_cnt} 张图片 (剥离 {', '.join(img_tags)})")
         else:
-            print("内嵌图片净化: 无需清理（无残留 EXIF/COM 的 JPEG 流）")
+            print("内嵌图片净化: 无需清理 (无残留 EXIF/COM/XMP 的图片流)")
 
-        return verify_with_exiftool(cmd, dst) if cmd else verify_with_pymupdf(dst)
+        return verify_with_exiftool(cmd, dst) if used_exiftool else verify_with_pymupdf(dst)
     finally:
         for f in (tmp_exif, tmp_out):
             if os.path.exists(f):
